@@ -14,6 +14,9 @@
         группа источников по шаблону + выгрузка сделок в CSV для ручного разбора
     python3 scripts/bitrix_report.py channels 2026-10
         сводка по каналам и авитологам (привязка источников — scripts/channels.json)
+    python3 scripts/bitrix_report.py week 2026-11-30 2026-12-06 --who Роман --avito week.csv
+        еженедельная сверка: контакты Avito по профилям ↔ заявки и квал-лиды в Битриксе
+        (линия → профиль — scripts/avito_lines.json, CSV «профиль;контакты;чаты;расход»)
 
 Период по умолчанию фильтруется по полю BEGINDATE («Дата начала») — так
 снимались все месяцы с мая 2026. Для сверки можно указать --date-field DATE_CREATE.
@@ -49,6 +52,7 @@ STAGE_RULES = [
     ("сделка успеш",     "Квал-лиды", True),
     ("бомжик",           "Дорого", True),
     ("отвалил",          "Глухой — не вышел на связь", False),
+    ("глухой",           "Глухой — не вышел на связь", False),   # с декабря 2026 колонка называется «глухой лид»
     ("сотру",            "Спам", False),  # в Битриксе встречается «сотружничество»
     ("неквал",           "Неквал — нецелевой", False),         # воронки сайта
     ("2025",             "Не учитывается", False),
@@ -296,9 +300,110 @@ def cmd_channels(args):
         print(f"\nСводка сохранена: {args.json}")
 
 
+def num_ru(s):
+    s = (s or "").replace(" ", "").replace(" ", "").replace("₽", "").replace(",", ".")
+    return float(s) if s else 0.0
+
+
+def cmd_week(args):
+    """Еженедельная сверка: скриншоты Avito по профилям ↔ заявки и квал-лиды в Битриксе (раздел 5.3 гайда)."""
+    cfg = json.load(open(args.lines, encoding="utf-8"))["profiles"]
+    if args.who:
+        cfg = [p for p in cfg if p["who"] == args.who]
+    avito = {}
+    if args.avito:  # профиль;контакты;чаты;расход — из «Статистика → Сводка» за ту же неделю
+        with open(args.avito, encoding="utf-8") as fh:
+            for row in csv.DictReader(fh, delimiter=";"):
+                avito[row["профиль"].strip()] = {"contacts": int(num_ru(row["контакты"])),
+                                                 "chats": int(num_ru(row["чаты"])), "spend": num_ru(row["расход"])}
+        unknown = set(avito) - {p["profile"] for p in cfg}
+        if unknown:
+            sys.exit(f"Профилей нет в {os.path.basename(args.lines)}: {', '.join(sorted(unknown))} — дописать.")
+    sources, stages, _, _ = load_dictionaries()
+    deals = [d for d in load_deals(args.date_from, args.date_to, args.date_field) if match(d.get("SOURCE_ID"), "*|AVITO")]
+    line_owner = {l: p["profile"] for p in json.load(open(args.lines, encoding="utf-8"))["profiles"] for l in p["lines"]}
+    by_line = collections.defaultdict(list)
+    for d in deals:
+        by_line[d.get("SOURCE_ID")].append(d)
+
+    short = {"В работе, пока непонятно": "работа", "Квал-лиды": "КВАЛ", "Дорого": "дорого",
+             "Глухой — не вышел на связь": "глухой", "Неквал — нецелевой": "неквал", "Спам": "спам"}
+    print(f"Avito ↔ Битрикс · {args.date_from} — {args.date_to} · поле {args.date_field} · снимок {time.strftime('%d.%m.%Y')}"
+          + (f" · {args.who}" if args.who else "") + "\n")
+    head = (f"{'Профиль':<38}{'конт':>5}{'чаты':>5}{'заяв':>5}{'от чат':>8}" + "".join(f"{v:>8}" for v in short.values())
+            + f"{'MEET':>6}{'расход':>10}{'₽/квал':>9}")
+    print(head)
+    tot = collections.Counter()
+    quals, unmapped = [], collections.Counter()
+
+    def row(label, ds, a):
+        r = summarize(ds, stages)
+        unmapped.update(r["unmapped"])
+        q = r["cats"]["Квал-лиды"]
+        ch = a.get("chats")
+        reach = pct(len(ds), ch) if ch else "—"
+        cost = f"{a['spend'] / q:,.0f}".replace(",", " ") if a.get("spend") and q else "—"
+        spend = f"{a['spend']:,.0f}".replace(",", " ") if "spend" in a else ""
+        print(f"{label[:37]:<38}{a.get('contacts', ''):>5}{ch if ch is not None else '':>5}{len(ds):>5}{reach:>8}"
+              + "".join(f"{r['cats'][c]:>8}" for c in short) + f"{r['meet']:>6}{spend:>10}{cost:>9}")
+        return r
+
+    for p in cfg:
+        ds = [d for l in p["lines"] for d in by_line.get(l, [])]
+        a = avito.get(p["profile"], {})
+        if not ds and not a:
+            continue
+        label = p["profile"] + ("" if p["lines"] else " (линия ?)")
+        r = row(label, ds, a)
+        tot["deals"] += len(ds); tot["meet"] += r["meet"]
+        for c in short:
+            tot[c] += r["cats"][c]
+        for k in ("contacts", "chats", "spend"):
+            tot[k] += a.get(k, 0)
+        quals += [(p["profile"], d) for d in ds if classify(stages.get(d.get("STAGE_ID"), ""))[0] == "Квал-лиды"]
+
+    # линии без профиля по channels.json уходят Роману — в отчёт Владислава их не включаем
+    rest = [] if args.who == "Владислав" else sorted((l for l in by_line if l not in line_owner),
+                                                    key=lambda s: int(s.split("|")[0]))
+    if rest:
+        print("\nЛинии без профиля в avito_lines.json (чья — спросить авитологов):")
+        for l in rest:
+            ds = by_line[l]
+            r = row(f"{l} {sources.get(l, '?').replace('Avito - ', '')}", ds, {})
+            tot["deals"] += len(ds); tot["meet"] += r["meet"]
+            for c in short:
+                tot[c] += r["cats"][c]
+            quals += [(sources.get(l, l), d) for d in ds if classify(stages.get(d.get("STAGE_ID"), ""))[0] == "Квал-лиды"]
+    q, sp = tot["Квал-лиды"], tot["spend"]
+    sp_s = f"{sp:,.0f}".replace(",", " ") if sp else ""
+    cost_s = f"{sp / q:,.0f}".replace(",", " ") if sp and q else "—"
+    print("-" * len(head))
+    print(f"{'ИТОГО':<38}{tot['contacts'] or '':>5}{tot['chats'] or '':>5}{tot['deals']:>5}"
+          f"{pct(tot['deals'], tot['chats']) if tot['chats'] else '—':>8}" + "".join(f"{tot[c]:>8}" for c in short)
+          + f"{tot['meet']:>6}{sp_s:>10}{cost_s:>9}")
+    if tot["contacts"]:
+        print(f"\nДоходимость: от контактов {pct(tot['deals'], tot['contacts'])}, от чатов {pct(tot['deals'], tot['chats'])} "
+              "(просмотр телефона заявку в Битриксе не создаёт).")
+    if unmapped:
+        print("НЕ РАЗНЕСЕНО (дописать в STAGE_RULES):", dict(unmapped))
+    print(f"\nКвал-лиды ({len(quals)}):")
+    for prof, d in sorted(quals, key=lambda x: x[1].get("BEGINDATE", "")):
+        print(f"  {d.get('BEGINDATE', '')[:10]}  #{d['ID']:<6} {stages.get(d.get('STAGE_ID'), ''):<18} {prof[:34]:<35} {(d.get('TITLE') or '')[:40]}")
+    print("\nКвал = Надо подумать + Моросят + Договор счёт + Сделка провалена + Сделка успешна (раздел 5.1). "
+          "Свежие заявки ещё в работе — квал-лидов за неделю со временем станет больше.")
+
+
 def main():
     ap = argparse.ArgumentParser(description="Воронки Битрикс24 через вебхук (только чтение)")
     sub = ap.add_subparsers(dest="cmd", required=True)
+    w = sub.add_parser("week", help="сверка Avito по профилям с заявками и квал-лидами Битрикса за период")
+    w.add_argument("date_from", help="ГГГГ-ММ-ДД, например 2026-11-30")
+    w.add_argument("date_to", help="ГГГГ-ММ-ДД включительно, например 2026-12-06")
+    w.add_argument("--avito", help="CSV «профиль;контакты;чаты;расход» со скриншотов Avito за ту же неделю")
+    w.add_argument("--who", choices=["Роман", "Владислав"], help="только профили одного авитолога")
+    w.add_argument("--lines", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "avito_lines.json"),
+                   help="соответствие «линия Битрикса → профиль Avito»")
+    w.add_argument("--date-field", default="BEGINDATE", choices=["BEGINDATE", "DATE_CREATE"])
     for name in ("sources", "funnel", "channels"):
         p = sub.add_parser(name)
         p.add_argument("month", help="ГГГГ-ММ, например 2026-10")
@@ -311,7 +416,7 @@ def main():
                            help="файл привязки источников к каналам и авитологам")
             p.add_argument("--json", help="сохранить сводку в JSON")
     args = ap.parse_args()
-    {"sources": cmd_sources, "funnel": cmd_funnel, "channels": cmd_channels}[args.cmd](args)
+    {"sources": cmd_sources, "funnel": cmd_funnel, "channels": cmd_channels, "week": cmd_week}[args.cmd](args)
 
 
 if __name__ == "__main__":
