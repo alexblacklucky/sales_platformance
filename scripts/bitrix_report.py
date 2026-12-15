@@ -316,9 +316,13 @@ def cmd_week(args):
             for row in csv.DictReader(fh, delimiter=";"):
                 avito[row["профиль"].strip()] = {"contacts": int(num_ru(row["контакты"])),
                                                  "chats": int(num_ru(row["чаты"])), "spend": num_ru(row["расход"])}
-        unknown = set(avito) - {p["profile"] for p in cfg}
+        # профиль ищется по текущему имени и по прежним (aliases) — кабинеты Avito часто переименовывают
+        names = {n: p["profile"] for p in cfg for n in [p["profile"]] + p.get("aliases", [])}
+        unknown = set(avito) - set(names)
         if unknown:
-            sys.exit(f"Профилей нет в {os.path.basename(args.lines)}: {', '.join(sorted(unknown))} — дописать.")
+            sys.exit(f"Профилей нет в {os.path.basename(args.lines)}: {', '.join(sorted(unknown))} — дописать "
+                     "(переименованный кабинет — в aliases, найти пару по динамике ±% в сводке Avito).")
+        avito = {names[k]: v for k, v in avito.items()}
     sources, stages, _, _ = load_dictionaries()
     deals = [d for d in load_deals(args.date_from, args.date_to, args.date_field) if match(d.get("SOURCE_ID"), "*|AVITO")]
     line_owner = {l: p["profile"] for p in json.load(open(args.lines, encoding="utf-8"))["profiles"] for l in p["lines"]}
