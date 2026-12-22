@@ -2,7 +2,7 @@
   "_описание": "Какие источники сделок Битрикса относятся к какому каналу и авитологу. Используется командой `python3 scripts/bitrix_report.py channels ГГГГ-ММ`. Шаблоны — как в shell: *|AVITO значит «любая открытая линия Avito». Источник проверяется по порядку, сделка уходит в первую подходящую группу. Новый профиль Avito у Владислава — дописать его SOURCE_ID в его группу, иначе он уйдёт Роману по общему шаблону. SOURCE_ID смотреть командой `sources`.",
   "groups": [
     {"name": "Avito · Владислав", "channel": "Avito",
-     "sources": ["96|AVITO", "98|AVITO", "100|AVITO", "102|AVITO", "106|AVITO", "108|AVITO", "110|AVITO", "112|AVITO"]},
+     "sources": ["96|AVITO", "98|AVITO", "100|AVITO", "102|AVITO", "106|AVITO", "108|AVITO", "110|AVITO", "112|AVITO", "114|AVITO", "116|AVITO"]},
     {"name": "Avito · Роман", "channel": "Avito",
      "sources": ["*|AVITO"]},
     {"name": "Яндекс.Директ — сайт, CRM-форма", "channel": "Яндекс",
